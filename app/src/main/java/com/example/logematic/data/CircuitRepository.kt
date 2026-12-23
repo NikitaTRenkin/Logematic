@@ -1,68 +1,87 @@
 package com.example.logematic.data
 
 import android.content.Context
-import android.util.AtomicFile
 import android.util.Log
-import com.example.logematic.core.model.GateType
-import java.io.File
+import com.example.logematic.core.model.Circuit
+import com.example.logematic.data.db.LibraryStorage
+import com.example.logematic.data.db.LogematicDatabase
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
-class CircuitRepository(context: Context) {
-    private val libraryFile = File(context.filesDir, "circuits_library.json")
-    private val atomicLibrary = AtomicFile(libraryFile)
-    private val legacyFile = File(context.filesDir, "saved_circuit.json")
-    private var writesBlocked = false
+/** Очередь записи общая для приложения и продолжает работу при закрытии экрана. */
+internal class CircuitRepository private constructor(private val context: Context) {
+    private val storage by lazy { LibraryStorage(LogematicDatabase.open(context)) }
+    private val opening = Mutex()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pending = Channel<LibrarySnapshot>(Channel.CONFLATED)
+    private val error = MutableStateFlow<String?>(null)
+    val storageError = error.asStateFlow()
 
-    var storageError: String? = null
-        private set
+    @Volatile private var latest: LibrarySnapshot? = null
 
-    fun availableGates(): List<GateType> = GateType.entries
+    suspend fun open(initial: Circuit): LibrarySnapshot = opening.withLock {
+        latest?.let { return@withLock it }
+        val loaded = withContext(Dispatchers.IO) {
+            storage.open { LegacyImport(context).read(initial) }
+        }
+        latest = loaded
+        scope.launch { writeSnapshots(loaded) }
+        loaded
+    }
 
-    fun loadLibrary(): CircuitLibrary? {
-        return try {
-            // AtomicFile поддерживает восстановление резервных копий старого формата Android.
-            if (libraryFile.exists() || File(libraryFile.path + ".bak").exists()) {
-                CircuitJson.decodeLibrary(atomicLibrary.readFully().toString(Charsets.UTF_8))
-                    .also { require(it.circuits.isNotEmpty()) }
-            } else {
-                migrateFromLegacy()
+    // Каждый снимок содержит всю библиотеку и прогресс, поэтому промежуточные события можно объединять.
+    @Synchronized
+    fun saveLibrary(library: CircuitLibrary) {
+        enqueue(checkNotNull(latest).copy(library = library))
+    }
+
+    @Synchronized
+    fun markCompleted(id: String) {
+        val current = checkNotNull(latest)
+        enqueue(current.copy(completed = current.completed + id))
+    }
+
+    @Synchronized
+    fun retrySave() {
+        enqueue(checkNotNull(latest))
+    }
+
+    private fun enqueue(snapshot: LibrarySnapshot) {
+        latest = snapshot
+        pending.trySend(snapshot).getOrThrow()
+    }
+
+    private suspend fun writeSnapshots(initial: LibrarySnapshot) {
+        var committed = initial
+        for (next in pending) {
+            try {
+                storage.save(committed, next)
+                committed = next
+                error.value = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("CircuitRepository", "Не удалось записать изменения", e)
+                error.value = "Изменения пока хранятся только в памяти. Повторите сохранение."
             }
-        } catch (e: Exception) {
-            // Ошибка чтения библиотеки не должна восприниматься как первый запуск приложения.
-            writesBlocked = true
-            storageError = "Не удалось открыть библиотеку. Исходный файл сохранён; изменения не записываются."
-            Log.e("CircuitRepository", "Cannot read circuit library", e)
-            null
         }
     }
 
-    private fun migrateFromLegacy(): CircuitLibrary? {
-        if (!legacyFile.exists()) return null
-        val legacy = CircuitJson.decode(legacyFile.readText())
-        val lib = CircuitLibrary(
-            currentCircuitId = legacy.id,
-            circuits = listOf(StoredCircuit(legacy, System.currentTimeMillis()))
-        )
-        // Исходные данные сохраняются до успешной записи новой версии библиотеки.
-        if (saveLibrary(lib)) legacyFile.delete()
-        return lib
-    }
+    companion object {
+        @Volatile private var instance: CircuitRepository? = null
 
-    fun saveLibrary(library: CircuitLibrary): Boolean {
-        if (writesBlocked) return false
-        var stream: java.io.FileOutputStream? = null
-        return try {
-            val bytes = CircuitJson.encodeLibrary(library).toByteArray(Charsets.UTF_8)
-            val output = atomicLibrary.startWrite()
-            stream = output
-            output.write(bytes)
-            atomicLibrary.finishWrite(output)
-            storageError = null
-            true
-        } catch (e: Exception) {
-            stream?.let { atomicLibrary.failWrite(it) }
-            storageError = "Не удалось сохранить схемы. Изменения пока находятся только в памяти."
-            Log.e("CircuitRepository", "Cannot save circuit library", e)
-            false
-        }
+        fun get(context: Context): CircuitRepository =
+            instance ?: synchronized(this) {
+                instance ?: CircuitRepository(context.applicationContext).also { instance = it }
+            }
     }
 }

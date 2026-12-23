@@ -21,7 +21,6 @@ import com.example.logematic.data.CircuitRenderer
 import com.example.logematic.data.CircuitRepository
 import com.example.logematic.data.CircuitSummary
 import com.example.logematic.data.LessonCheckResult
-import com.example.logematic.data.LessonProgressStore
 import com.example.logematic.data.lessonSnapshot
 import com.example.logematic.data.Lessons
 import com.example.logematic.data.StoredCircuit
@@ -40,8 +39,7 @@ import java.util.UUID
 
 class CircuitViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val repository = CircuitRepository(application)
-    private val lessonProgress = LessonProgressStore(application)
+    private val repository = CircuitRepository.get(application)
     private var lessonCheckJob: Job? = null
     private val simulator = Simulator()
     private val sequentialEngine = SequentialEngine(simulator)
@@ -69,42 +67,47 @@ class CircuitViewModel(application: Application) : AndroidViewModel(application)
     val uiState: StateFlow<CircuitUiState> = _uiState.asStateFlow()
 
     init {
-        val loaded = repository.loadLibrary()
-        val completedLessons = lessonProgress.load()
-        if (loaded != null && loaded.circuits.isNotEmpty()) {
-            library = loaded
-            val current = library.circuits
-                .firstOrNull { it.circuit.id == library.currentCircuitId }?.circuit
-                ?: library.circuits.first().circuit
+        openLibrary()
+    }
+
+    fun retryStorage() {
+        val state = _uiState.value
+        if (state.openingLibrary) return
+        if (state.currentCircuitId == null) openLibrary() else repository.retrySave()
+    }
+
+    private fun openLibrary() {
+        _uiState.update { it.copy(openingLibrary = true, storageError = null) }
+        viewModelScope.launch {
+            val loaded = try {
+                repository.open(defaultCircuit())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("CircuitViewModel", "Не удалось открыть библиотеку", e)
+                _uiState.update {
+                    it.copy(
+                        openingLibrary = false,
+                        storageError = "Не удалось открыть библиотеку. Проверьте свободное место и повторите попытку. Исходные данные сохранены."
+                    )
+                }
+                return@launch
+            }
+            library = loaded.library
+            val current = library.circuits.first { it.circuit.id == library.currentCircuitId }.circuit
             resetHistoryInternal(current)
             _uiState.value = CircuitUiState(
-                palette = repository.availableGates(),
-                completedLessonIds = completedLessons,
-                storageError = repository.storageError,
+                openingLibrary = false,
+                palette = GateType.entries,
+                completedLessonIds = loaded.completed.intersect(Lessons.all.map { it.id }.toSet()),
+                storageError = repository.storageError.value,
                 circuit = current,
                 currentCircuitId = current.id,
-                circuits = buildSummaries(),
-                canUndo = canUndoValue(),
-                canRedo = canRedoValue()
+                circuits = buildSummaries()
             )
-        } else {
-            val initial = defaultCircuit()
-            library = CircuitLibrary(
-                currentCircuitId = initial.id,
-                circuits = listOf(StoredCircuit(initial, System.currentTimeMillis()))
-            )
-            persistLibrary()
-            resetHistoryInternal(initial)
-            _uiState.value = CircuitUiState(
-                palette = repository.availableGates(),
-                completedLessonIds = completedLessons,
-                storageError = repository.storageError,
-                circuit = initial,
-                currentCircuitId = initial.id,
-                circuits = buildSummaries(),
-                canUndo = canUndoValue(),
-                canRedo = canRedoValue()
-            )
+            repository.storageError.collect { message ->
+                _uiState.update { it.copy(storageError = message) }
+            }
         }
     }
 
@@ -132,7 +135,6 @@ class CircuitViewModel(application: Application) : AndroidViewModel(application)
 
     private fun persistLibrary() {
         repository.saveLibrary(library)
-        _uiState.update { it.copy(storageError = repository.storageError) }
     }
 
     private fun saveCircuitToLibrary(circuit: Circuit) {
@@ -600,7 +602,7 @@ class CircuitViewModel(application: Application) : AndroidViewModel(application)
             }
             val passed = result is LessonCheckResult.Success
             val completed = if (passed) current.completedLessonIds + lesson.id else current.completedLessonIds
-            val saveFailed = passed && !lessonProgress.save(completed)
+            if (passed) repository.markCompleted(lesson.id)
             _uiState.update {
                 it.copy(
                     lessonCheckResult = result,
@@ -608,7 +610,6 @@ class CircuitViewModel(application: Application) : AndroidViewModel(application)
                     lessonCheckInProgress = false,
                     completedLessonIds = completed,
                     snackbarMessage = when {
-                        saveFailed -> "Урок пройден, но сохранить прогресс не удалось."
                         passed -> "Урок пройден!"
                         else -> null
                     }

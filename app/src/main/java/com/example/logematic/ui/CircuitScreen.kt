@@ -124,6 +124,24 @@ import com.example.logematic.ui.timing.timingIntervals
 @Composable
 fun CircuitScreen(viewModel: CircuitViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    if (state.openingLibrary || state.currentCircuitId == null) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                if (state.openingLibrary) {
+                    LinearProgressIndicator()
+                    Text("Открываем библиотеку схем", modifier = Modifier.padding(12.dp))
+                } else {
+                    Text(state.storageError.orEmpty(), textAlign = TextAlign.Center)
+                    Button(onClick = viewModel::retryStorage) { Text("Повторить") }
+                }
+            }
+        }
+        return
+    }
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
 
@@ -142,6 +160,7 @@ fun CircuitScreen(viewModel: CircuitViewModel) {
     CircuitScreenContent(
         state = state,
         clipboardManager = clipboardManager,
+        onRetryStorage = viewModel::retryStorage,
         onToggleTheme = viewModel::toggleTheme,
         onToggleSimulation = viewModel::toggleSimulation,
         onStepSimulation = viewModel::stepSimulation,
@@ -211,6 +230,7 @@ fun CircuitScreen(viewModel: CircuitViewModel) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CircuitScreenContent(
+    onRetryStorage: () -> Unit,
     state: CircuitUiState,
     clipboardManager: ClipboardManager,
     onToggleTheme: () -> Unit,
@@ -392,7 +412,7 @@ private fun CircuitScreenContent(
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                "1.0",
+                                "1.1",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontWeight = FontWeight.Medium
@@ -635,12 +655,15 @@ private fun CircuitScreenContent(
                     color = MaterialTheme.colorScheme.errorContainer,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = message,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(12.dp)
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = message,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f).padding(12.dp)
+                        )
+                        TextButton(onClick = onRetryStorage) { Text("Повторить") }
+                    }
                 }
             }
             if (insideBlock) {

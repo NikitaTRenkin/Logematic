@@ -30,6 +30,7 @@ data class TimingSnapshot(
 )
 
 data class CircuitUiState(
+    val openingLibrary: Boolean = true,
     val palette: List<GateType> = emptyList(),
     val circuit: Circuit = Circuit(),
     val isSimulating: Boolean = false,
